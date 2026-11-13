@@ -68,38 +68,86 @@ function sleep(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
+// Refuses to carry on unless the tab that asked for the shot is still the one Chrome
+// would actually photograph.
+//
+// This matters more than it looks. captureVisibleTab takes a WINDOW id, not a tab id,
+// and photographs whichever tab is active in that window at the moment it runs. A
+// capture takes tens of seconds, so a user who switches tabs partway through would
+// otherwise get a different site's pixels silently stitched into the middle of their
+// image — or a confusing permission error, since activeTab was never granted for the
+// tab that ended up in front.
+//
+// chrome.tabs.query needs no "tabs" permission for this. Without that permission the
+// Tab objects come back with url and title stripped out, but id and windowId — the
+// only fields looked at here — are always present.
+async function assertStillActive(tab) {
+  const [active] = await chrome.tabs.query({
+    active: true,
+    windowId: tab.windowId,
+  });
+
+  if (!active || active.id !== tab.id) {
+    const error = new Error("the tab being captured is no longer the active one");
+    // The overlay puts this on its bar; everything else only reaches the console.
+    error.userMessage =
+      "Capture stopped — another tab came to the front. Keep this tab in front while it runs.";
+    throw error;
+  }
+}
+
 // Takes one screenshot of the visible area of the tab that asked for it, waiting first
 // if the last shot was too recent. Retries once, because the rate limit is shared with
 // anything else on the machine that might be capturing.
-async function captureVisibleTab(windowId) {
+async function captureVisibleTab(tab) {
   const waitFor = MIN_GAP_BETWEEN_CAPTURES - (Date.now() - lastCaptureTime);
   if (waitFor > 0) await sleep(waitFor);
 
+  // Checked after the wait rather than before it: the front tab can change during it.
+  await assertStillActive(tab);
+
   try {
     lastCaptureTime = Date.now();
-    return await chrome.tabs.captureVisibleTab(windowId, { format: "png" });
+    return await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
   } catch (error) {
+    // A failed check is the user switching tabs, not a rate limit — let it through
+    // rather than spending a retry on a shot we have already decided not to take.
+    if (error && error.userMessage) throw error;
+
     console.warn("[scroll-region-capture] capture failed, retrying once:", error);
     await sleep(MIN_GAP_BETWEEN_CAPTURES);
+    await assertStillActive(tab);
     lastCaptureTime = Date.now();
-    return await chrome.tabs.captureVisibleTab(windowId, { format: "png" });
+    return await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
   }
 }
 
 // The content script sends { type: "CAPTURE_VIEWPORT" } once per strip and waits for
 // the resulting data URL. Replies are always shaped { ok: true, dataUrl } or
-// { ok: false, error }, so the content script never has to guess what went wrong.
+// { ok: false, error, userMessage }, so the content script never has to guess what
+// went wrong — and when there is something worth showing the user, it gets a sentence
+// it can put straight on the bar.
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || message.type !== "CAPTURE_VIEWPORT") return;
 
-  const windowId = sender.tab ? sender.tab.windowId : undefined;
+  // The whole tab, not just its window: assertStillActive needs the tab id to tell
+  // whether this is still the tab Chrome would photograph.
+  const tab = sender.tab;
+  if (!tab || tab.id === undefined || tab.windowId === undefined) {
+    sendResponse({ ok: false, error: "the request did not come from a tab" });
+    return true;
+  }
 
   captureQueue = captureQueue
-    .then(() => captureVisibleTab(windowId))
+    .then(() => captureVisibleTab(tab))
     .then((dataUrl) => sendResponse({ ok: true, dataUrl }))
     .catch((error) => {
       console.error("[scroll-region-capture] capture error:", error);
-      sendResponse({ ok: false, error: String((error && error.message) || error) });
+      sendResponse({
+        ok: false,
+        error: String((error && error.message) || error),
+        userMessage: (error && error.userMessage) || "",
+      });
     });
 
   // Returning true tells Chrome we will call sendResponse later, and to keep the

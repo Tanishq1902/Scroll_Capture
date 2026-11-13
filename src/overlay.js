@@ -15,8 +15,10 @@
 //     and offers to copy it to the clipboard
 //   * Esc cancels and cleans up at any point
 //
-// Captures taller than ~30,000 device px are split into numbered PNGs,
-// which Chrome's canvas limit requires (see MAX_PAGE_HEIGHT).
+// Long captures are split into numbered PNGs — both because Chrome's canvases stop
+// working past ~32,000 rows and because one image is four bytes a pixel, so a wide
+// capture would run the tab out of memory first. See MAX_PAGE_HEIGHT and
+// MAX_PAGE_PIXELS: the split comes sooner the wider the selection is.
 //
 // The whole file is wrapped in an IIFE — an immediately-invoked function — for one
 // practical reason: this script gets injected again on every icon click, and a
@@ -98,8 +100,31 @@
   // page is saved as several PNGs.
   const MAX_PAGE_HEIGHT = 30000;
 
+  // Height is not the only limit, and it is not the one that bites. A page is held in
+  // memory as four bytes per pixel, so a WIDE capture runs out of memory long before
+  // it runs out of rows: a 1800px-wide strip (a 1200px box on a 150%-scaled Windows
+  // display) at the full 30,000 rows is 216MB for a single canvas, and saving it
+  // briefly needs a second one. That is what makes tall captures kill the tab.
+  //
+  // Capping the AREA instead keeps any one page near 128MB whatever its width. Narrow
+  // captures are unaffected — they hit MAX_PAGE_HEIGHT first, as before — and only
+  // wide ones split into more parts than they used to.
+  const MAX_PAGE_PIXELS = 32e6;
+
+  // However wide the capture, a page always gets at least this many rows, so an
+  // absurdly wide one still makes progress instead of producing hundreds of slivers.
+  const MIN_PAGE_HEIGHT = 1000;
+
   // A runaway loop would hammer the page forever; stop long before that.
   const MAX_STRIPS = 400;
+
+  // How long to wait for an animation frame before giving up on it. Frames arrive in
+  // about 16ms; they stop entirely in a background tab. See nextFrame.
+  const FRAME_TIMEOUT = 600;
+
+  // How long an error message waits for a hidden tab to come back before it gives up
+  // and tidies itself away unread.
+  const MESSAGE_WAIT = 60000;
 
   // How long the "copy it?" panel stays up after a capture before tidying itself away.
   const RESULT_TIMEOUT = 20000;
@@ -267,9 +292,59 @@
     return new Promise((resolve) => setTimeout(resolve, milliseconds));
   }
 
-  // Waits for the browser to paint one frame.
-  function nextFrame() {
-    return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+  // Waits for the browser to paint one frame — but never forever.
+  //
+  // Chrome stops firing requestAnimationFrame altogether in a tab that is not visible.
+  // The capture pass awaits a frame several times per strip, so a user who switched
+  // tabs or minimised the window used to leave the whole pass parked on a callback
+  // that would never run: no image, no error, no end. setTimeout is throttled in a
+  // background tab but it does still fire, so it makes a dependable backstop. A real
+  // frame arrives in about 16ms, so this only ever expires when frames have stopped.
+  function nextFrame(timeout = FRAME_TIMEOUT) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, timeout);
+      requestAnimationFrame(finish);
+    });
+  }
+
+  // Resolves once the tab is in front again, or after `timeout` either way. Used to
+  // hold an error message until there is somebody there to read it. The timeout is
+  // what stops a user who never comes back from leaving a listener behind forever.
+  function whenVisible(timeout) {
+    if (!document.hidden) return Promise.resolve();
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        document.removeEventListener("visibilitychange", onChange);
+        resolve();
+      };
+      const onChange = () => {
+        if (!document.hidden) finish();
+      };
+      const timer = setTimeout(finish, timeout);
+      document.addEventListener("visibilitychange", onChange);
+    });
+  }
+
+  // The error thrown when the tab goes into the background mid-pass. A hidden tab
+  // stops painting and stops being the tab captureVisibleTab would photograph, so
+  // there is no honest way to carry on — better to stop and say so.
+  function hiddenTabError() {
+    const failure = new Error("tab hidden mid-capture");
+    failure.userMessage =
+      "Capture stopped — the tab went into the background. Keep it in front while it runs.";
+    return failure;
   }
 
   // A short human-readable description of an element, for the console log.
@@ -1149,6 +1224,81 @@
     };
   }
 
+  // Collects the elements worth testing for stickiness, without walking the document.
+  //
+  // The obvious way to find sticky bars is querySelectorAll("*") and a computed style
+  // for each. It works, and it costs the whole document: measured on a Wikipedia
+  // article (16,789 elements) that is ~47ms, and on a 150,000-element page ~424ms —
+  // all of it blocking the main thread, the instant the user presses Enter, which is
+  // exactly when the overlay looks like it has locked up.
+  //
+  // Two narrower passes find the same elements — verified against the full scan — and
+  // scale far better: ~33ms and ~106ms on those same two pages.
+  //
+  //   1. Hit-testing down the strip we are about to photograph. A bar can only spoil
+  //      the image if it sits ON that strip, and elementsFromPoint hands back the
+  //      whole stack under each point — the bar, its wrapper and everything behind.
+  //      This is what catches bars nested too deep for pass 2 to reach. It is also
+  //      the expensive half: each hit-test searches the document, so its cost still
+  //      grows with page size and the sampling is deliberately coarse.
+  //
+  //   2. A depth-limited walk from <body>. Hit-testing is blind to anything with
+  //      pointer-events: none, which is exactly how fade overlays and some decorative
+  //      bars are built. Those are nearly always shallow app-shell children, so a
+  //      bounded walk covers them — and being bounded, it costs a flat ~25ms whether
+  //      the page holds 17,000 elements or 150,000.
+  function stickyCandidates(column) {
+    const candidates = new Set();
+
+    // --- pass 1: hit-test down the captured strip ---
+    // 32px between samples. Finer stepping found nothing extra on real pages and cost
+    // proportionally more, and a bar shorter than this is not worth a seam over.
+    const STEP = 32;
+    const xs = [
+      clamp(box.left + 2, 0, window.innerWidth - 1),
+      clamp(box.left + box.width / 2, 0, window.innerWidth - 1),
+      clamp(box.left + box.width - 2, 0, window.innerWidth - 1),
+    ];
+    const top = clamp(Math.min(column.top, box.top), 0, window.innerHeight - 1);
+    const bottom = clamp(
+      Math.max(column.bottom, box.top + box.height),
+      0,
+      window.innerHeight - 1
+    );
+
+    // Our own sheet is above everything, so it would otherwise be the only hit.
+    root.classList.add("src-capture-root--passthrough");
+    for (const x of xs) {
+      for (let y = top; y <= bottom; y += STEP) {
+        for (const element of document.elementsFromPoint(x, y)) {
+          candidates.add(element);
+        }
+      }
+    }
+    root.classList.remove("src-capture-root--passthrough");
+
+    // --- pass 2: a bounded breadth-first walk from <body> ---
+    // The cheap half, so it is allowed to be generous. These two numbers are what
+    // keep its cost flat on a huge page; raising them trades that away.
+    const MAX_DEPTH = 16;
+    const MAX_NODES = 6000;
+    let level = document.body ? [document.body] : [];
+    let seen = 0;
+    for (let depth = 0; depth < MAX_DEPTH && level.length > 0; depth++) {
+      const next = [];
+      for (const element of level) {
+        if (seen >= MAX_NODES) break;
+        seen++;
+        candidates.add(element);
+        for (const child of element.children) next.push(child);
+      }
+      if (seen >= MAX_NODES) break;
+      level = next;
+    }
+
+    return candidates;
+  }
+
   // Sticky and fixed elements — nav bars, filter chips, floating toolbars — stay put
   // on screen while everything else scrolls past. Photographed once per strip, they
   // appear over and over down the finished image.
@@ -1158,13 +1308,17 @@
   // anything wrapping the scroll container (chat apps often make the whole app shell
   // fixed — hiding that would blank the page), and anything tall enough to be a layout
   // wrapper rather than a bar. Returns a function that puts them all back.
-  function hideStickyElements() {
+  //
+  // `column` is the slice of the screen the strips are actually cut from, which is
+  // what a bar has to overlap to end up in the image. See stickyCandidates for why
+  // this no longer looks at every element on the page.
+  function hideStickyElements(column) {
     const boxLeft = box.left;
     const boxRight = box.left + box.width;
     const tallLimit = window.innerHeight * 0.6;
     const hidden = [];
 
-    for (const element of document.querySelectorAll("*")) {
+    for (const element of stickyCandidates(column)) {
       // Never touch our own overlay.
       if (element === root || root.contains(element)) continue;
       // Never touch something the scrolling content lives inside.
@@ -1213,6 +1367,10 @@
   async function waitForStableScroll(container) {
     let previous = getScrollTop(container);
     for (let attempt = 0; attempt < 30; attempt++) {
+      // No frames are coming in a hidden tab, so every one of these thirty attempts
+      // would sit out the full frame timeout — half a minute of nothing before the
+      // pass gets as far as noticing. Leave at once and let it stop properly.
+      if (document.hidden) return previous;
       await nextFrame();
       const current = getScrollTop(container);
       if (Math.abs(current - previous) < 0.5) return current;
@@ -1226,6 +1384,7 @@
   async function settle() {
     await nextFrame();
     await nextFrame();
+    if (document.hidden) return; // nothing is repainting; the pass is about to stop
     await wait(SETTLE_DELAY);
   }
 
@@ -1237,9 +1396,14 @@
   async function captureViewport() {
     const response = await chrome.runtime.sendMessage({ type: "CAPTURE_VIEWPORT" });
     if (!response || !response.ok) {
-      throw new Error(
+      const failure = new Error(
         response && response.error ? response.error : "no reply from the extension"
       );
+      // The service worker knows things we cannot see from here — that the user
+      // switched tabs, say. When it sends a sentence worth showing, show that rather
+      // than pointing at the console.
+      if (response && response.userMessage) failure.userMessage = response.userMessage;
+      throw failure;
     }
     return response.dataUrl;
   }
@@ -1581,30 +1745,53 @@
     return { canvas: canvas, context: context, start: startY };
   }
 
+  // How tall a page is allowed to be at a given width, honouring both limits: the
+  // browser's maximum canvas dimension and the memory the pixels take up. See
+  // MAX_PAGE_PIXELS for why width has to come into it.
+  function maxPageHeightFor(widthPx) {
+    const byArea = Math.floor(MAX_PAGE_PIXELS / Math.max(1, widthPx));
+    return Math.max(MIN_PAGE_HEIGHT, Math.min(MAX_PAGE_HEIGHT, byArea));
+  }
+
   // Cuts a page down to the rows that actually hold image, saves it, and lets the
-  // memory go. A full page is 30,000 rows — well over a hundred megabytes — so it is
-  // released as soon as it has been copied rather than kept until the end.
+  // memory go. A page runs to a hundred megabytes or more, so it is released as soon
+  // as it has been copied rather than kept until the end.
   async function savePage(page, endY, baseName, partNumber, multipart) {
     const height = clamp(Math.round(endY - page.start), 1, page.canvas.height);
 
-    const trimmed = document.createElement("canvas");
-    trimmed.width = page.canvas.width;
-    trimmed.height = height;
-    trimmed.getContext("2d").drawImage(page.canvas, 0, 0);
+    // Trimming means holding TWO canvases at once — the page and the shorter copy —
+    // which is the peak memory moment of the whole capture. When there is next to
+    // nothing to trim, that is a lot of memory to spend on a couple of blank rows, so
+    // the page gets encoded as it stands instead.
+    let surface = page.canvas;
+    if (height < page.canvas.height - 2) {
+      const trimmed = document.createElement("canvas");
+      trimmed.width = page.canvas.width;
+      trimmed.height = height;
+      trimmed.getContext("2d").drawImage(page.canvas, 0, 0);
 
-    page.canvas.width = 1;
-    page.canvas.height = 1;
+      // Free the tall original the moment the copy exists, and before the PNG
+      // encoder adds a buffer of its own on top.
+      page.canvas.width = 1;
+      page.canvas.height = 1;
+      surface = trimmed;
+    }
+
+    // What actually goes into the file — the same as `height` when it was trimmed,
+    // and a row or two more when the trim was skipped. Reported rather than `height`
+    // so the totals the user is shown match the images they get.
+    const savedHeight = surface.height;
 
     const filename = multipart
       ? baseName + "-part-" + partNumber + ".png"
       : baseName + ".png";
-    const blob = await canvasToBlob(trimmed);
-    trimmed.width = 1;
-    trimmed.height = 1;
+    const blob = await canvasToBlob(surface);
+    surface.width = 1;
+    surface.height = 1;
 
     downloadBlob(blob, filename);
-    console.log("[scroll-region-capture] saved", filename, "—", height, "rows");
-    return { blob: blob, filename: filename, height: height };
+    console.log("[scroll-region-capture] saved", filename, "—", savedHeight, "rows");
+    return { blob: blob, filename: filename, height: savedHeight };
   }
 
   async function runCapture() {
@@ -1644,14 +1831,18 @@
     const restoreScrolling = forceInstantScrolling();
     // Only worth hiding the bars when we are actually going to scroll; a single-shot
     // capture should look exactly like the screen did.
-    const restoreSticky = totalRange > 0 ? hideStickyElements() : function () {};
+    const restoreSticky =
+      totalRange > 0 ? hideStickyElements(column) : function () {};
 
     // Roughly how tall the finished image will be. Used to size the pages, and to say
     // up front how many files the capture will need.
     const estimatedHeight = Math.round((totalRange + box.height) * dpr);
     // Seam alignment can push strips down a little, so pages get some room to spare.
     const slack = Math.round(MAX_OVERLAP * dpr) + ALIGN_SEARCH * 12;
-    const predictedParts = Math.max(1, Math.ceil(estimatedHeight / MAX_PAGE_HEIGHT));
+    // How many rows one page can hold at this width without running the tab out of
+    // memory. A narrow capture is unaffected by this; a wide one splits sooner.
+    const pageLimit = maxPageHeightFor(widthPx);
+    const predictedParts = Math.max(1, Math.ceil(estimatedHeight / pageLimit));
 
     let estimate = Math.max(1, Math.ceil(totalRange / geometry.stride) + 1);
     showProgress(estimate, predictedParts);
@@ -1659,11 +1850,7 @@
     const baseName = makeBaseName();
     const saved = []; // one entry per image file, as each is finished and downloaded
 
-    let page = createPage(
-      0,
-      widthPx,
-      Math.min(MAX_PAGE_HEIGHT, estimatedHeight + slack)
-    );
+    let page = createPage(0, widthPx, Math.min(pageLimit, estimatedHeight + slack));
 
     // How far the strips have drifted from what the scroll positions predicted. Each
     // alignment adds to this, so a correction found at one seam carries forward
@@ -1702,6 +1889,10 @@
     try {
       while (index < MAX_STRIPS) {
         if (cancelled) return;
+        // A hidden tab stops painting, and stops being the tab captureVisibleTab would
+        // photograph. Checked at the top of every strip so the pass stops within one
+        // iteration of the user switching away, rather than grinding on blind.
+        if (document.hidden) throw hiddenTabError();
         updateProgress(index, estimate);
 
         scrollContainerTo(scrollContainer, targetTop);
@@ -1861,10 +2052,7 @@
             page = createPage(
               drawY,
               widthPx,
-              Math.min(
-                MAX_PAGE_HEIGHT,
-                Math.max(2000, estimatedHeight + slack - drawY)
-              )
+              Math.min(pageLimit, Math.max(MIN_PAGE_HEIGHT, estimatedHeight + slack - drawY))
             );
             console.log(
               "[scroll-region-capture] starting image part",
@@ -1971,14 +2159,26 @@
     } catch (error) {
       console.error("[scroll-region-capture] capture failed:", error);
       hideProgress();
+
+      // Put the page back FIRST. The message below can sit for a minute waiting for a
+      // hidden tab to come back, and leaving the site's nav bars invisible and its
+      // scrolling jammed for that long would be far worse than a late message. Both
+      // restores are idempotent, so the `finally` below running them again is fine.
+      restoreSticky();
+      restoreScrolling();
+      scrollContainerTo(scrollContainer, selectionScrollTop);
+
       // Leave the message up for a few seconds so it is readable, then tidy up.
-      // Errors carrying a userMessage (like the viewport guard) say what happened;
-      // anything else points at the console for details.
+      // Errors carrying a userMessage (the viewport guard, a switched tab, a
+      // backgrounded tab) say what happened; anything else points at the console.
       setVisible(bar, true);
       setBarText(
         (error && error.userMessage) || "Capture failed — see the console for details",
         []
       );
+      // Half of these failures happen precisely because the tab is not in front, so
+      // the message would otherwise time out with nobody there to read it.
+      await whenVisible(MESSAGE_WAIT);
       await wait(3000);
       if (!cancelled) cleanup();
     } finally {

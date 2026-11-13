@@ -1,0 +1,38 @@
+<!-- icon.svg — the master artwork. The PNGs in this folder are rendered from the
+     same geometry by scripts/make-icons.py; edit this to see the design, edit that
+     to change what ships. Drawn in a 128-unit square. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1D4ED8"/>
+      <stop offset="1" stop-color="#3B82F6"/>
+    </linearGradient>
+    <filter id="lift" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="3" stdDeviation="2.2" flood-color="#0C1E46" flood-opacity="0.43"/>
+    </filter>
+  </defs>
+
+  <!-- The tile. 28 is the corner radius Chrome's toolbar reads best at. -->
+  <rect width="128" height="128" rx="28" fill="url(#bg)"/>
+
+  <!-- The capture itself: a page-strip, taller than it is wide. -->
+  <g filter="url(#lift)">
+    <rect x="18" y="22" width="54" height="84" rx="7" fill="#fff"/>
+  </g>
+
+  <!-- Lines of content, so the strip reads as a page and not a blank card. -->
+  <g fill="#93B4F0">
+    <rect x="26" y="32" width="38" height="6.5" rx="3.25" fill="#172554"/>
+    <rect x="26" y="46" width="38" height="5" rx="2.5"/>
+    <rect x="26" y="57" width="28" height="5" rx="2.5"/>
+    <rect x="26" y="68" width="38" height="5" rx="2.5"/>
+    <rect x="26" y="79" width="21" height="5" rx="2.5"/>
+    <rect x="26" y="90" width="33" height="5" rx="2.5"/>
+  </g>
+
+  <!-- The arrow: the capture keeps going down the page. -->
+  <g fill="#fff">
+    <rect x="89.5" y="30" width="11" height="48" rx="5.5"/>
+    <path d="M80 72 H110 L95 100 Z"/>
+  </g>
+</svg>

@@ -1,3 +1,5 @@
+![Scroll Region Capture](docs/banner.png)
+
 # 📸 Scroll Region Capture
 
 **Screenshot part of a scrolling page — not the whole thing.**
@@ -102,6 +104,8 @@ manifest.json       # Manifest V3, activeTab + scripting only
 src/background.js   # Injects overlay + takes screenshots
 src/overlay.js      # UI, scrolling, stitching, saving
 src/overlay.css     # Overlay styles (src-capture-* classes)
+icons/              # Toolbar icons (icon.svg is the editable master)
+scripts/make-icons.py  # Re-renders icons/ and docs/banner.png (needs Pillow)
 SPEC.md             # Full technical spec
 ```
 
@@ -123,7 +127,7 @@ See [SPEC.md](SPEC.md) for how scrolling, seams, fades, and splitting work, plus
 
 Quick manual check: a Wikipedia article (window scroll), a Claude/ChatGPT thread (inner scroll + fades), a sticky header, a retina screen, `Esc` mid-capture, and capture twice without reload. Full list in [SPEC.md](SPEC.md).
 
-Roadmap highlights: icon set, wheel-forwarding while overlay is open, preview before save, JPEG/WebP/PDF, Firefox port.
+Roadmap highlights: wheel-forwarding while overlay is open, preview before save, JPEG/WebP/PDF, Firefox port.
 
 Ground rules: **no build step, no libraries, no site-specific selectors, no network requests.** Every function gets a short why-comment. See [SPEC.md](SPEC.md) § Ground rules.
 
