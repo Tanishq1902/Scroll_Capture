@@ -126,6 +126,12 @@
   // and tidies itself away unread.
   const MESSAGE_WAIT = 60000;
 
+  // How long one hunt for sticky bars may take before the capture settles for a
+  // cheaper, less thorough one. Generous on purpose: it runs once per screenshot,
+  // next to a screenshot that costs about a second, and missing a floating control
+  // spoils the image while a slightly slower capture does not. See hideStickyElements.
+  const SCAN_BUDGET = 150; // milliseconds
+
   // How long the "copy it?" panel stays up after a capture before tidying itself away.
   const RESULT_TIMEOUT = 20000;
 
@@ -1224,29 +1230,21 @@
     };
   }
 
-  // Collects the elements worth testing for stickiness, without walking the document.
+  // The cheap way to collect elements worth testing for stickiness, used only once a
+  // thorough scan has proved too slow on this page. See sweep() for the choice.
   //
-  // The obvious way to find sticky bars is querySelectorAll("*") and a computed style
-  // for each. It works, and it costs the whole document: measured on a Wikipedia
-  // article (16,789 elements) that is ~47ms, and on a 150,000-element page ~424ms —
-  // all of it blocking the main thread, the instant the user presses Enter, which is
-  // exactly when the overlay looks like it has locked up.
+  // Two narrower passes. They find nearly everything looking at every element does,
+  // for a fraction of the work — but "nearly" is the whole problem, and why this is
+  // no longer the default. It missed the small round "scroll to bottom" button on
+  // claude.ai, which then printed itself down the middle of people's captures.
   //
-  // Two narrower passes find the same elements — verified against the full scan — and
-  // scale far better: ~33ms and ~106ms on those same two pages.
+  //   1. Hit-testing down the strip we are about to photograph. A bar can only
+  //      spoil the image if it sits ON that strip, and elementsFromPoint hands back
+  //      the whole stack under each point. This catches bars at any depth, but only
+  //      where a sample line happens to cross them.
   //
-  //   1. Hit-testing down the strip we are about to photograph. A bar can only spoil
-  //      the image if it sits ON that strip, and elementsFromPoint hands back the
-  //      whole stack under each point — the bar, its wrapper and everything behind.
-  //      This is what catches bars nested too deep for pass 2 to reach. It is also
-  //      the expensive half: each hit-test searches the document, so its cost still
-  //      grows with page size and the sampling is deliberately coarse.
-  //
-  //   2. A depth-limited walk from <body>. Hit-testing is blind to anything with
-  //      pointer-events: none, which is exactly how fade overlays and some decorative
-  //      bars are built. Those are nearly always shallow app-shell children, so a
-  //      bounded walk covers them — and being bounded, it costs a flat ~25ms whether
-  //      the page holds 17,000 elements or 150,000.
+  //   2. A depth-limited walk from <body>, which also sees the pointer-events: none
+  //      overlays that hit-testing is blind to. Bounded, so its cost stays flat.
   function stickyCandidates(column) {
     const candidates = new Set();
 
@@ -1254,6 +1252,11 @@
     // 32px between samples. Finer stepping found nothing extra on real pages and cost
     // proportionally more, and a bar shorter than this is not worth a seam over.
     const STEP = 32;
+    // Three columns: the two edges and the middle. Widening this to five was measured
+    // at roughly three times the cost on a heavy page (213ms against 75ms per sweep),
+    // and the pass now sweeps before every screenshot, so that price would be paid
+    // over and over. The known gap is a narrow floating control that overlaps the box
+    // without crossing any of these three lines; the walk below is the backstop.
     const xs = [
       clamp(box.left + 2, 0, window.innerWidth - 1),
       clamp(box.left + box.width / 2, 0, window.innerWidth - 1),
@@ -1312,53 +1315,100 @@
   // `column` is the slice of the screen the strips are actually cut from, which is
   // what a bar has to overlap to end up in the image. See stickyCandidates for why
   // this no longer looks at every element on the page.
+  //
+  // Returns { sweep, restore }. Sweeping ONCE at the start is not enough: plenty of
+  // these things are not on the page when the capture begins and fade in while it
+  // runs. Claude's own "scroll to bottom" button is the clearest example — it appears
+  // the moment the view leaves the bottom of the thread, so a capture that started at
+  // the bottom never saw it, and it printed itself into the middle of the image. The
+  // pass therefore sweeps again before every screenshot, which the cheap candidate
+  // scan above is what makes affordable.
   function hideStickyElements(column) {
-    const boxLeft = box.left;
-    const boxRight = box.left + box.width;
     const tallLimit = window.innerHeight * 0.6;
     const hidden = [];
+    // Elements already dealt with. Without this a second sweep would record our own
+    // "hidden" as an element's original value and never give its real one back.
+    const handled = new Set();
 
-    for (const element of stickyCandidates(column)) {
-      // Never touch our own overlay.
-      if (element === root || root.contains(element)) continue;
-      // Never touch something the scrolling content lives inside.
-      if (scrollContainer && element.contains(scrollContainer)) continue;
+    // Start thorough and stay thorough unless this page proves it cannot afford it.
+    // Looking at every element is the only way to be CERTAIN nothing is missed, and
+    // on an ordinary page it is not even slow — a Wikipedia article (16,789 elements)
+    // measures about 47ms, nothing beside the second each screenshot costs. Judging
+    // it by a timer rather than by an element count matters: element counts are a
+    // poor proxy (35,000 trivial spans measured faster than 17,000 Wikipedia nodes),
+    // and a long chat thread would quietly cross any fixed limit and start missing
+    // things again. The first sweep is therefore always thorough, whatever the page.
+    let sampling = false;
 
-      const style = getComputedStyle(element);
-      if (style.position !== "fixed" && style.position !== "sticky") continue;
-      if (style.visibility === "hidden" || style.display === "none") continue;
+    function sweep() {
+      const boxLeft = box.left;
+      const boxRight = box.left + box.width;
+      const startedAt = Date.now();
 
-      const rect = element.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) continue;
-      if (rect.height > tallLimit) continue; // a wrapper, not a bar
-      // Only bars that overlap the box horizontally can ever intrude into it.
-      if (rect.right <= boxLeft || rect.left >= boxRight) continue;
+      const candidates = sampling
+        ? stickyCandidates(column)
+        : document.querySelectorAll("*");
 
-      hidden.push({
-        element: element,
-        value: element.style.getPropertyValue("visibility"),
-        priority: element.style.getPropertyPriority("visibility"),
-      });
-      element.style.setProperty("visibility", "hidden", "important");
-    }
+      for (const element of candidates) {
+        if (handled.has(element)) continue;
+        // Never touch our own overlay.
+        if (element === root || root.contains(element)) continue;
+        // Never touch something the scrolling content lives inside.
+        if (scrollContainer && element.contains(scrollContainer)) continue;
 
-    if (hidden.length > 0) {
-      console.log(
-        "[scroll-region-capture] hid",
-        hidden.length,
-        "sticky/fixed element(s) so they do not repeat down the image",
-        hidden.map((entry) => describe(entry.element))
-      );
-    }
+        const style = getComputedStyle(element);
+        if (style.position !== "fixed" && style.position !== "sticky") continue;
+        if (style.visibility === "hidden" || style.display === "none") continue;
 
-    return function restore() {
-      for (const entry of hidden) {
-        if (entry.value) {
-          entry.element.style.setProperty("visibility", entry.value, entry.priority);
-        } else {
-          entry.element.style.removeProperty("visibility");
-        }
+        const rect = element.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) continue;
+        if (rect.height > tallLimit) continue; // a wrapper, not a bar
+        // Only bars that overlap the box horizontally can ever intrude into it.
+        if (rect.right <= boxLeft || rect.left >= boxRight) continue;
+
+        handled.add(element);
+        hidden.push({
+          element: element,
+          value: element.style.getPropertyValue("visibility"),
+          priority: element.style.getPropertyPriority("visibility"),
+        });
+        element.style.setProperty("visibility", "hidden", "important");
+
+        console.log(
+          "[scroll-region-capture] hiding",
+          describe(element),
+          "so it does not repeat down the image"
+        );
       }
+
+      // This runs before every screenshot, so a slow sweep would be paid over and
+      // over. If the thorough scan cannot keep inside its budget on this page, drop
+      // to the cheaper sampling for the rest of the pass — after it has already done
+      // one complete pass, so nothing on screen at the start was ever missed.
+      const took = Date.now() - startedAt;
+      if (!sampling && took > SCAN_BUDGET) {
+        sampling = true;
+        console.log(
+          "[scroll-region-capture] looking at every element took",
+          took + "ms on this page (" + candidates.length + " elements);",
+          "using the cheaper sampled scan for the rest of the capture"
+        );
+      }
+    }
+
+    sweep();
+
+    return {
+      sweep: sweep,
+      restore: function restore() {
+        for (const entry of hidden) {
+          if (entry.value) {
+            entry.element.style.setProperty("visibility", entry.value, entry.priority);
+          } else {
+            entry.element.style.removeProperty("visibility");
+          }
+        }
+      },
     };
   }
 
@@ -1831,8 +1881,11 @@
     const restoreScrolling = forceInstantScrolling();
     // Only worth hiding the bars when we are actually going to scroll; a single-shot
     // capture should look exactly like the screen did.
-    const restoreSticky =
-      totalRange > 0 ? hideStickyElements(column) : function () {};
+    const sticky =
+      totalRange > 0
+        ? hideStickyElements(column)
+        : { sweep: function () {}, restore: function () {} };
+    const restoreSticky = sticky.restore;
 
     // Roughly how tall the finished image will be. Used to size the pages, and to say
     // up front how many files the capture will need.
@@ -1916,6 +1969,12 @@
             "Window resized or zoomed — capture stopped before the image could come out broken";
           throw failure;
         }
+
+        // Catch any bar that has appeared since the last shot. Floating controls come
+        // and go as the view moves — a "scroll to bottom" button is not there while
+        // you are at the bottom — so the sweep has to happen here, after the page has
+        // settled at its new position, not only once before the pass began.
+        sticky.sweep();
 
         // Do the rate-limit waiting now, while the page is free to move, rather than
         // after we have measured it.

@@ -293,7 +293,10 @@ exactly like the screen did.
 Chrome canvases fail above roughly 32,767 pixels in either dimension, and — the dangerous
 part — **a canvas past the limit returns a blank image rather than throwing**.
 
-So the image is built in pages of at most `MAX_PAGE_HEIGHT` (30,000) device pixels. When a
+So the image is built in pages of at most `MAX_PAGE_HEIGHT` (30,000) device pixels — and
+of at most `MAX_PAGE_PIXELS` in area, because a wide page runs out of memory long before
+it runs out of rows (never fewer than `MIN_PAGE_HEIGHT` rows, so very wide captures still
+make progress). When a
 strip would run off the end of the current page, that page is cut **exactly at the strip's
 first row**, so the two files join with nothing missing and nothing repeated. The finished
 page is trimmed to its filled height, encoded, downloaded and released before the next
@@ -352,7 +355,12 @@ All at the top of `src/overlay.js`. CSS pixels unless stated.
 | `SETTLE_DELAY` | 350 | Pause after scrolling, for repaint and lazy loading |
 | `CAPTURE_GAP` | 650 | Minimum ms between screenshots |
 | `MAX_PAGE_HEIGHT` | 30000 | Device pixels per file before splitting |
+| `MAX_PAGE_PIXELS` | 32e6 | Most pixels (width × height) one page may hold, so wide captures split before they run out of memory |
+| `MIN_PAGE_HEIGHT` | 1000 | Fewest rows a page gets, however wide the capture |
 | `MAX_STRIPS` | 400 | Hard stop on the capture loop |
+| `FRAME_TIMEOUT` | 600 | Ms to wait for an animation frame before giving up (frames stop in background tabs) |
+| `MESSAGE_WAIT` | 60000 | Ms an error message waits for a hidden tab to come back |
+| `SCAN_BUDGET` | 150 | Ms one sticky-bar sweep may take before falling back to the cheaper scan |
 | `RESULT_TIMEOUT` | 20000 | How long the result panel lingers |
 | `ALIGN_BAND` | 28 | Rows matched at each seam (device px) |
 | `ALIGN_SEARCH` | 120 | Search range either side of the prediction (device px) |
@@ -413,8 +421,6 @@ Honest limitations, not bugs to be surprised by:
   deliberate: those two edges are what the user chose.
 - **A page boundary in a split capture** is placed at a strip boundary and is not
   re-aligned across files.
-- **Icons.** `manifest.json` declares none, so Chrome shows the default puzzle piece. A
-  16/48/128px set is needed before any store submission.
 - **Clipboard.** The automatic copy can be refused if the window loses focus during a long
   capture; the result panel's Copy button is the fallback. Only the first part of a split
   capture is copied.
