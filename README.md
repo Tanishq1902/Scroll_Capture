@@ -308,24 +308,6 @@ Contributions are welcome. A few ground rules keep this extension small and trus
 
 ---
 
-## 🚧 Limitations
-
-- **iframes** don't scroll; reaching inside them would need broader permissions.
-- Sticky bars inside **shadow DOM** aren't hidden.
-- **Virtualised / infinite lists** may re-render mid-capture; seams then fall back to the scroll estimate.
-- **Vertical only.** `chrome://` pages and the Chrome Web Store block all extensions.
-- Switching windows mid-capture can block the automatic copy; use the **Copy image** button. Only part 1 of a split capture goes to the clipboard.
-
-## 🗺️ Roadmap
-
-- [ ] Chrome Web Store listing
-- [ ] Scroll-wheel forwarding while the overlay is open
-- [ ] Preview before saving
-- [ ] JPEG / WebP / PDF output
-- [ ] Firefox port
-
----
-
 ## 📄 License
 
 Released under the [MIT License](LICENSE). © 2026 Sadaram Tanishq
